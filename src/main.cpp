@@ -1,33 +1,13 @@
 #include <Geode/Geode.hpp>
-#include <Geode/modify/CCTextInputNode.hpp>
-#include <Geode/modify/LevelSearchLayer.hpp>
-#include <Geode/modify/LevelBrowserLayer.hpp>
-#include <Geode/modify/CCKeyboardDispatcher.hpp>
-#include <Geode/modify/CCMenuItem.hpp>
-#include <Geode/modify/PlayLayer.hpp>
-#include "rumble.hpp"
+#include <Geode/modify/MenuLayer.hpp>
+#include <Geode/modify/LevelInfoLayer.hpp>
+#include <ctime>
 
 using namespace geode::prelude;
 
-// ---------------------------------------------------------------------------
-// Helpers
-// ---------------------------------------------------------------------------
-
-template <class T>
-static T setting(char const* key) {
-    return Mod::get()->getSettingValue<T>(key);
-}
-
-static bool controllerConnected() {
-    return PlatformToolbox::isControllerConnected();
-}
-
-static bool keyboardWanted() {
-    auto mode = setting<std::string>("keyboard-mode");
-    if (mode == "Always") return true;
-    if (mode == "Off") return false;
-    return controllerConnected();
-}
+// ===========================================================================
+// Small helpers
+// ===========================================================================
 
 static std::string lower(std::string s) {
     for (auto& c : s) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
@@ -40,134 +20,175 @@ static std::string trim(std::string s) {
     return s;
 }
 
-static bool inGameplay() {
-    return PlayLayer::get() != nullptr || LevelEditorLayer::get() != nullptr;
+static void goTo(CCScene* scene) {
+    if (scene) CCDirector::get()->pushScene(CCTransitionFade::create(0.35f, scene));
 }
 
-// ----- Recent searches (saved between sessions) -----
+// A GD sprite, trying a few frame names in order
+static CCSprite* frameSprite(std::initializer_list<char const*> names) {
+    for (auto name : names) {
+        if (CCSpriteFrameCache::sharedSpriteFrameCache()->spriteFrameByName(name)) return CCSprite::createWithSpriteFrameName(name);
+    }
+    return nullptr;
+}
+
+// ----- Recently opened levels (IDs, newest first) -----
+
+static void rememberLevel(int id) {
+    if (id <= 0) return;
+    auto ids = Mod::get()->getSavedValue<std::vector<int>>("recent-levels");
+    std::erase(ids, id);
+    ids.insert(ids.begin(), id);
+    if (ids.size() > 12) ids.resize(12);
+    Mod::get()->setSavedValue("recent-levels", ids);
+}
+
+static std::vector<GJGameLevel*> recentLevels(size_t max) {
+    std::vector<GJGameLevel*> out;
+    auto glm = GameLevelManager::get();
+    for (int id : Mod::get()->getSavedValue<std::vector<int>>("recent-levels")) {
+        if (auto lvl = glm->getSavedLevel(id)) out.push_back(lvl);
+        if (out.size() >= max) return out;
+    }
+    // top up with saved levels if you haven't opened many yet
+    if (auto saved = glm->getSavedLevels(false, 0)) {
+        for (auto lvl : CCArrayExt<GJGameLevel*>(saved)) {
+            if (out.size() >= max) break;
+            if (std::find(out.begin(), out.end(), lvl) == out.end()) out.push_back(lvl);
+        }
+    }
+    return out;
+}
+
+// ----- Recent searches -----
 
 static std::vector<std::string> recentSearches() {
-    auto all = Mod::get()->getSavedValue<std::vector<std::string>>("recent-searches");
-    size_t count = static_cast<size_t>(std::max<int64_t>(0, setting<int64_t>("recent-count")));
-    if (all.size() > count) all.resize(count);
-    return all;
+    return Mod::get()->getSavedValue<std::vector<std::string>>("recent-searches");
 }
 
 static void rememberSearch(std::string text) {
     text = trim(text);
     if (text.empty()) return;
-    auto all = Mod::get()->getSavedValue<std::vector<std::string>>("recent-searches");
+    auto all = recentSearches();
     std::erase_if(all, [&](std::string const& s) { return lower(s) == lower(text); });
     all.insert(all.begin(), text);
-    if (all.size() > 8) all.resize(8);
+    if (all.size() > 6) all.resize(6);
     Mod::get()->setSavedValue("recent-searches", all);
 }
 
-// ---------------------------------------------------------------------------
-// The big on-screen keyboard (touch + controller)
-// ---------------------------------------------------------------------------
+// ----- Difficulty face + colour for a level -----
 
-struct KeyboardOptions {
-    std::string title = "Type";
-    std::string initial;
-    size_t maxLen = 0;
-    std::string allowed;          // empty = anything
-    bool numpad = false;          // 0-9 pad (level IDs, numbers)
-    std::vector<std::string> recent;
-    std::function<void(std::string const&)> onDone;
-};
+static int difficultyOf(GJGameLevel* lvl) {
+    if (lvl->m_autoLevel) return -1;
+    if (lvl->m_demon.value() > 0) {
+        switch (lvl->m_demonDifficulty) {
+            case 3: return 7;   // easy demon
+            case 4: return 8;   // medium
+            case 5: return 9;   // insane
+            case 6: return 10;  // extreme
+            default: return 6;  // hard
+        }
+    }
+    return lvl->getAverageDifficulty();
+}
+
+static ccColor3B difficultyColor(int diff) {
+    switch (diff) {
+        case -1: return { 70, 90, 120 };
+        case 1: return { 40, 110, 200 };
+        case 2: return { 40, 150, 80 };
+        case 3: return { 200, 140, 30 };
+        case 4: return { 200, 70, 50 };
+        case 5: return { 170, 60, 170 };
+        case 0: return { 70, 80, 100 };
+        default: return { 140, 30, 40 }; // demons
+    }
+}
+
+// ===========================================================================
+// Shared look
+// ===========================================================================
+
+static constexpr ccColor3B TILE = { 38, 56, 104 };
+static constexpr ccColor3B TEXT_DIM = { 170, 185, 215 };
+
+static CCScale9Sprite* box(CCSize size, ccColor3B color, GLubyte opacity = 255) {
+    auto spr = CCScale9Sprite::create("square02b_001.png");
+    spr->setContentSize(size);
+    spr->setColor(color);
+    spr->setOpacity(opacity);
+    return spr;
+}
+
+static CCLayerGradient* background() {
+    auto win = CCDirector::get()->getWinSize();
+    auto bg = CCLayerGradient::create({ 22, 40, 86, 255 }, { 8, 12, 32, 255 });
+    bg->setContentSize(win);
+    return bg;
+}
+
+// ===========================================================================
+// Big on-screen keyboard
+// ===========================================================================
 
 class HandheldKeyboard : public Popup {
 protected:
     static constexpr float W = 470.f;
+    static constexpr float H = 285.f;
     static constexpr float KEY_H = 30.f;
     static constexpr float GAP = 4.f;
-    static constexpr char RECENT_MARK = '\x01';
 
     struct Key {
-        std::string label; // one character, SHIFT / SPACE / DEL / CLEAR / DONE, or RECENT_MARK + text
+        std::string label;
         float width;
         CCScale9Sprite* bg = nullptr;
         CCLabelBMFont* text = nullptr;
     };
 
     std::vector<std::vector<Key>> m_rows;
-    KeyboardOptions m_opts;
     std::string m_text;
+    size_t m_maxLen = 0;
     bool m_upper = false;
-    int m_row = 0;
+    int m_row = 1;
     int m_col = 0;
-    float m_h = 285.f;
     CCLabelBMFont* m_display = nullptr;
+    std::function<void(std::string const&)> m_onDone;
 
-    static inline bool s_open = false;
+    bool init(std::string const& title, std::string initial, size_t maxLen, std::function<void(std::string const&)> onDone) {
+        if (!Popup::init(W, H)) return false;
+        this->setTitle(title);
+        m_text = std::move(initial);
+        m_maxLen = maxLen;
+        m_onDone = std::move(onDone);
 
-    static bool isRecent(Key const& k) { return !k.label.empty() && k.label[0] == RECENT_MARK; }
-
-    void buildRows() {
-        auto row = [](std::string chars, std::vector<std::string> extra = {}, float w = 38.f) {
-            std::vector<Key> keys;
-            for (char c : chars) keys.push_back({ std::string(1, c), w });
-            for (auto& e : extra) keys.push_back({ e, w });
-            return keys;
-        };
-
-        if (!m_opts.recent.empty()) {
-            std::vector<Key> chips;
-            for (auto& r : m_opts.recent) {
-                float w = std::clamp(18.f + static_cast<float>(r.size()) * 7.f, 50.f, 120.f);
-                chips.push_back({ std::string(1, RECENT_MARK) + r, w });
-            }
-            m_rows.push_back(std::move(chips));
-        }
-
-        if (m_opts.numpad) {
-            m_rows.push_back(row("123", {}, 70.f));
-            m_rows.push_back(row("456", {}, 70.f));
-            m_rows.push_back(row("789", {}, 70.f));
-            m_rows.push_back({ { "DEL", 70.f }, { "0", 70.f }, { "DONE", 70.f } });
-            return;
-        }
-        m_rows.push_back(row("1234567890"));
-        m_rows.push_back(row("qwertyuiop"));
-        m_rows.push_back(row("asdfghjkl", { "-" }));
-        m_rows.push_back(row("zxcvbnm", { ".", "!", "?" }));
-        m_rows.push_back({ { "SHIFT", 70.f }, { "SPACE", 150.f }, { "DEL", 60.f }, { "CLEAR", 64.f }, { "DONE", 80.f } });
-    }
-
-    bool init(KeyboardOptions opts) {
-        m_opts = std::move(opts);
-        if (!m_opts.allowed.empty() && std::all_of(m_opts.allowed.begin(), m_opts.allowed.end(),
-                [](char c) { return std::isdigit(static_cast<unsigned char>(c)); })) {
-            m_opts.numpad = true;
-        }
-        this->buildRows();
-        int keyRows = static_cast<int>(m_rows.size());
-        m_h = 120.f + keyRows * (KEY_H + GAP);
-
-        if (!Popup::init(W, m_h)) return false;
-        this->setTitle(m_opts.title);
-        m_text = m_opts.initial;
-        s_open = true;
-
-        // What you've typed so far
-        auto box = CCScale9Sprite::create("square02b_001.png");
-        box->setColor({ 0, 0, 0 });
-        box->setOpacity(110);
-        box->setContentSize({ W - 50.f, 34.f });
-        box->setPosition({ W / 2, m_h - 62.f });
-        m_mainLayer->addChild(box);
+        auto field = box({ W - 50.f, 34.f }, { 0, 0, 0 }, 110);
+        field->setPosition({ W / 2, H - 62.f });
+        m_mainLayer->addChild(field);
 
         m_display = CCLabelBMFont::create("", "bigFont.fnt");
-        m_display->setPosition({ W / 2, m_h - 62.f });
+        m_display->setPosition({ W / 2, H - 62.f });
         m_mainLayer->addChild(m_display);
+
+        auto row = [](std::string chars, std::vector<std::string> extra = {}) {
+            std::vector<Key> keys;
+            for (char c : chars) keys.push_back({ std::string(1, c), 38.f });
+            for (auto& e : extra) keys.push_back({ e, 38.f });
+            return keys;
+        };
+        m_rows = {
+            row("1234567890"),
+            row("qwertyuiop"),
+            row("asdfghjkl", { "-" }),
+            row("zxcvbnm", { ".", "!", "?" }),
+            { { "SHIFT", 70.f }, { "SPACE", 150.f }, { "DEL", 60.f }, { "CLEAR", 64.f }, { "DONE", 80.f } },
+        };
 
         auto menu = CCMenu::create();
         menu->setPosition({ 0.f, 0.f });
         m_mainLayer->addChild(menu);
 
-        float y = m_h - 104.f;
-        for (int r = 0; r < keyRows; r++) {
+        float y = H - 104.f;
+        for (int r = 0; r < static_cast<int>(m_rows.size()); r++) {
             auto& keys = m_rows[r];
             float total = -GAP;
             for (auto& k : keys) total += k.width + GAP;
@@ -176,23 +197,17 @@ protected:
                 auto& k = keys[c];
                 auto node = CCNode::create();
                 node->setContentSize({ k.width, KEY_H });
-
-                k.bg = CCScale9Sprite::create("square02b_001.png");
-                k.bg->setContentSize({ k.width, KEY_H });
+                k.bg = box({ k.width, KEY_H }, TILE);
                 k.bg->setPosition({ k.width / 2, KEY_H / 2 });
                 node->addChild(k.bg);
-
-                bool recent = isRecent(k);
-                auto shown = recent ? k.label.substr(1) : k.label;
-                k.text = CCLabelBMFont::create(shown.c_str(), recent ? "chatFont.fnt" : "bigFont.fnt");
-                k.text->limitLabelWidth(k.width - 8.f, recent ? 0.7f : (shown.size() == 1 ? 0.55f : 0.42f), 0.1f);
+                k.text = CCLabelBMFont::create(k.label.c_str(), "bigFont.fnt");
+                k.text->limitLabelWidth(k.width - 8.f, k.label.size() == 1 ? 0.55f : 0.42f, 0.1f);
                 k.text->setPosition({ k.width / 2, KEY_H / 2 + 1.f });
                 node->addChild(k.text);
-
                 auto btn = CCMenuItemExt::createSpriteExtra(node, [this, r, c](CCMenuItemSpriteExtra*) {
                     m_row = r;
                     m_col = c;
-                    this->pressSelected();
+                    this->press();
                 });
                 btn->setPosition({ x + k.width / 2, y });
                 menu->addChild(btn);
@@ -201,14 +216,7 @@ protected:
             y -= KEY_H + GAP;
         }
 
-        // start on the first normal key row
-        m_row = (!m_opts.recent.empty() && keyRows > 1) ? 1 : 0;
-        if (!m_opts.numpad && m_row + 1 < keyRows) m_row += 1; // letters row, not digits
-        m_col = 0;
-
-        auto hint = CCLabelBMFont::create(m_opts.numpad
-            ? "A: press   X: delete   Start: done   B: close"
-            : "A: press   X: delete   Y: space   LB: shift   Start: done   B: close", "chatFont.fnt");
+        auto hint = CCLabelBMFont::create("A: press   X: delete   Y: space   LB: shift   Start: done   B: close", "chatFont.fnt");
         hint->setScale(0.5f);
         hint->setOpacity(170);
         hint->setPosition({ W / 2, 16.f });
@@ -218,48 +226,25 @@ protected:
         return true;
     }
 
-    void onClose(CCObject* sender) override {
-        s_open = false;
-        Popup::onClose(sender);
-    }
-
-    bool allowed(char c) const {
-        if (m_opts.maxLen > 0 && m_text.size() >= m_opts.maxLen) return false;
-        return m_opts.allowed.empty() || m_opts.allowed.find(c) != std::string::npos;
-    }
-
     void type(char c) {
         if (m_upper && std::isalpha(static_cast<unsigned char>(c))) c = static_cast<char>(std::toupper(c));
-        if (!this->allowed(c)) return;
+        if (m_maxLen > 0 && m_text.size() >= m_maxLen) return;
         m_text += c;
         this->refresh();
     }
 
-    void backspace() {
-        if (!m_text.empty()) m_text.pop_back();
-        this->refresh();
-    }
-
-    void toggleShift() {
-        if (m_opts.numpad) return;
-        m_upper = !m_upper;
-        this->refresh();
-    }
-
     void finish() {
-        auto done = m_opts.onDone;
+        auto done = m_onDone;
         auto text = m_text;
         this->onClose(nullptr);
         if (done) done(text);
     }
 
-    void pressSelected() {
-        auto const& key = m_rows[m_row][m_col];
-        auto const& label = key.label;
-        if (isRecent(key)) { m_text = label.substr(1); return this->finish(); }
-        if (label == "SHIFT") this->toggleShift();
+    void press() {
+        auto const& label = m_rows[m_row][m_col].label;
+        if (label == "SHIFT") { m_upper = !m_upper; this->refresh(); }
         else if (label == "SPACE") this->type(' ');
-        else if (label == "DEL") this->backspace();
+        else if (label == "DEL") { if (!m_text.empty()) m_text.pop_back(); this->refresh(); }
         else if (label == "CLEAR") { m_text.clear(); this->refresh(); }
         else if (label == "DONE") this->finish();
         else this->type(label[0]);
@@ -268,7 +253,6 @@ protected:
     void move(int dr, int dc) {
         int rows = static_cast<int>(m_rows.size());
         if (dr != 0) {
-            // keep roughly the same horizontal spot when changing rows
             float frac = (m_col + 0.5f) / m_rows[m_row].size();
             m_row = (m_row + dr + rows) % rows;
             m_col = std::clamp(static_cast<int>(frac * m_rows[m_row].size()), 0, static_cast<int>(m_rows[m_row].size()) - 1);
@@ -288,9 +272,7 @@ protected:
             for (int c = 0; c < static_cast<int>(m_rows[r].size()); c++) {
                 auto& k = m_rows[r][c];
                 bool selected = r == m_row && c == m_col;
-                bool special = k.label.size() > 1;
-                ccColor3B col = special ? ccColor3B{ 45, 52, 78 } : ccColor3B{ 34, 38, 56 };
-                if (isRecent(k)) col = { 70, 45, 100 };
+                ccColor3B col = k.label.size() > 1 ? ccColor3B{ 52, 72, 124 } : TILE;
                 if (k.label == "DONE") col = { 30, 130, 60 };
                 if (k.label == "SHIFT" && m_upper) col = { 120, 90, 20 };
                 if (selected) col = { 0, 160, 255 };
@@ -306,23 +288,20 @@ protected:
 
     void keyDown(enumKeyCodes key, double timestamp) override {
         int code = static_cast<int>(key);
-        // Typing on a real keyboard still works
-        if (code >= 0x41 && code <= 0x5A) { this->type(static_cast<char>('a' + (code - 0x41))); return; }
-        if (code >= 0x30 && code <= 0x39) { this->type(static_cast<char>(code)); return; }
+        if (code >= 0x41 && code <= 0x5A) return this->type(static_cast<char>('a' + (code - 0x41)));
+        if (code >= 0x30 && code <= 0x39) return this->type(static_cast<char>(code));
         switch (key) {
-            case enumKeyCodes::KEY_Up: case enumKeyCodes::CONTROLLER_Up: case enumKeyCodes::CONTROLLER_LTHUMBSTICK_UP:
-                return this->move(-1, 0);
-            case enumKeyCodes::KEY_Down: case enumKeyCodes::CONTROLLER_Down: case enumKeyCodes::CONTROLLER_LTHUMBSTICK_DOWN:
-                return this->move(1, 0);
-            case enumKeyCodes::KEY_Left: case enumKeyCodes::CONTROLLER_Left: case enumKeyCodes::CONTROLLER_LTHUMBSTICK_LEFT:
-                return this->move(0, -1);
-            case enumKeyCodes::KEY_Right: case enumKeyCodes::CONTROLLER_Right: case enumKeyCodes::CONTROLLER_LTHUMBSTICK_RIGHT:
-                return this->move(0, 1);
-            case enumKeyCodes::CONTROLLER_A: return this->pressSelected();
+            case enumKeyCodes::KEY_Up: case enumKeyCodes::CONTROLLER_Up: case enumKeyCodes::CONTROLLER_LTHUMBSTICK_UP: return this->move(-1, 0);
+            case enumKeyCodes::KEY_Down: case enumKeyCodes::CONTROLLER_Down: case enumKeyCodes::CONTROLLER_LTHUMBSTICK_DOWN: return this->move(1, 0);
+            case enumKeyCodes::KEY_Left: case enumKeyCodes::CONTROLLER_Left: case enumKeyCodes::CONTROLLER_LTHUMBSTICK_LEFT: return this->move(0, -1);
+            case enumKeyCodes::KEY_Right: case enumKeyCodes::CONTROLLER_Right: case enumKeyCodes::CONTROLLER_LTHUMBSTICK_RIGHT: return this->move(0, 1);
+            case enumKeyCodes::CONTROLLER_A: return this->press();
             case enumKeyCodes::KEY_Enter: case enumKeyCodes::CONTROLLER_Start: return this->finish();
-            case enumKeyCodes::KEY_Backspace: case enumKeyCodes::CONTROLLER_X: return this->backspace();
+            case enumKeyCodes::KEY_Backspace: case enumKeyCodes::CONTROLLER_X:
+                if (!m_text.empty()) m_text.pop_back();
+                return this->refresh();
             case enumKeyCodes::KEY_Space: case enumKeyCodes::CONTROLLER_Y: return this->type(' ');
-            case enumKeyCodes::CONTROLLER_LB: return this->toggleShift();
+            case enumKeyCodes::CONTROLLER_LB: m_upper = !m_upper; return this->refresh();
             case enumKeyCodes::CONTROLLER_B: return this->onClose(nullptr);
             default: break;
         }
@@ -330,42 +309,205 @@ protected:
     }
 
 public:
-    static bool isOpen() { return s_open; }
-
-    static HandheldKeyboard* create(KeyboardOptions opts) {
+    static void open(std::string const& title, std::string initial, size_t maxLen, std::function<void(std::string const&)> onDone) {
         auto ret = new HandheldKeyboard();
-        if (ret->init(std::move(opts))) {
+        if (ret->init(title, std::move(initial), maxLen, std::move(onDone))) {
             ret->autorelease();
-            return ret;
+            ret->show();
+        } else {
+            delete ret;
         }
-        delete ret;
-        return nullptr;
     }
 };
 
-static void openKeyboard(KeyboardOptions opts) {
-    if (HandheldKeyboard::isOpen()) return;
-    if (auto kb = HandheldKeyboard::create(std::move(opts))) kb->show();
-}
+// ===========================================================================
+// Base for the console screens: rows of buttons you move through with a pad
+// ===========================================================================
 
-// ---------------------------------------------------------------------------
-// Quick filters: one press for the common online lists
-// ---------------------------------------------------------------------------
-
-static void openSearch(GJSearchObject* obj) {
-    CCDirector::get()->pushScene(CCTransitionFade::create(0.4f, LevelBrowserLayer::scene(obj)));
-}
-
-class QuickFilters : public Popup {
+class FocusLayer : public CCLayer {
 protected:
-    bool init() {
-        if (!Popup::init(400.f, 230.f)) return false;
-        this->setTitle("Quick Filters");
+    std::vector<std::vector<CCMenuItemSpriteExtra*>> m_rows;
+    int m_r = 0;
+    int m_c = 0;
+    CCDrawNode* m_focus = nullptr;
+    float m_time = 0.f;
 
-        struct Preset {
-            char const* name;
-            std::function<GJSearchObject*()> make;
-        };
+    bool initFocus() {
+        this->setKeyboardEnabled(true);
+        this->setKeypadEnabled(true);
+        m_focus = CCDrawNode::create();
+        this->addChild(m_focus, 50);
+        this->scheduleUpdate();
+        return true;
+    }
+
+    void addRow(std::vector<CCMenuItemSpriteExtra*> row) {
+        if (!row.empty()) m_rows.push_back(std::move(row));
+    }
+
+    CCMenuItemSpriteExtra* focused() {
+        if (m_rows.empty()) return nullptr;
+        m_r = std::clamp(m_r, 0, static_cast<int>(m_rows.size()) - 1);
+        m_c = std::clamp(m_c, 0, static_cast<int>(m_rows[m_r].size()) - 1);
+        return m_rows[m_r][m_c];
+    }
+
+    void move(int dr, int dc) {
+        if (m_rows.empty()) return;
+        if (dr != 0) {
+            float frac = (m_c + 0.5f) / m_rows[m_r].size();
+            m_r = std::clamp(m_r + dr, 0, static_cast<int>(m_rows.size()) - 1);
+            m_c = std::clamp(static_cast<int>(frac * m_rows[m_r].size()), 0, static_cast<int>(m_rows[m_r].size()) - 1);
+        }
+        if (dc != 0) m_c = std::clamp(m_c + dc, 0, static_cast<int>(m_rows[m_r].size()) - 1);
+    }
+
+    void update(float dt) override {
+        m_time += dt;
+        m_focus->clear();
+        auto item = this->focused();
+        if (!item || !item->getParent()) return;
+        auto bb = item->boundingBox();
+        auto a = this->convertToNodeSpace(item->getParent()->convertToWorldSpace(bb.origin));
+        auto b = this->convertToNodeSpace(item->getParent()->convertToWorldSpace(bb.origin + CCPoint(bb.size.width, bb.size.height)));
+        float pad = 3.f;
+        CCPoint p1 = { std::min(a.x, b.x) - pad, std::min(a.y, b.y) - pad };
+        CCPoint p2 = { std::max(a.x, b.x) + pad, std::max(a.y, b.y) + pad };
+        float pulse = 0.7f + 0.3f * std::sin(m_time * 5.f);
+        ccColor4F col = { 1.f, 1.f, 1.f, pulse };
+        m_focus->drawSegment(p1, { p2.x, p1.y }, 1.4f, col);
+        m_focus->drawSegment({ p2.x, p1.y }, p2, 1.4f, col);
+        m_focus->drawSegment(p2, { p1.x, p2.y }, 1.4f, col);
+        m_focus->drawSegment({ p1.x, p2.y }, p1, 1.4f, col);
+    }
+
+    virtual void onBack() = 0;
+    virtual void onY() {}
+
+    void keyBackClicked() override { this->onBack(); }
+
+    void keyDown(enumKeyCodes key, double timestamp) override {
+        switch (key) {
+            case enumKeyCodes::KEY_Up: case enumKeyCodes::CONTROLLER_Up: case enumKeyCodes::CONTROLLER_LTHUMBSTICK_UP: return this->move(-1, 0);
+            case enumKeyCodes::KEY_Down: case enumKeyCodes::CONTROLLER_Down: case enumKeyCodes::CONTROLLER_LTHUMBSTICK_DOWN: return this->move(1, 0);
+            case enumKeyCodes::KEY_Left: case enumKeyCodes::CONTROLLER_Left: case enumKeyCodes::CONTROLLER_LTHUMBSTICK_LEFT: return this->move(0, -1);
+            case enumKeyCodes::KEY_Right: case enumKeyCodes::CONTROLLER_Right: case enumKeyCodes::CONTROLLER_LTHUMBSTICK_RIGHT: return this->move(0, 1);
+            case enumKeyCodes::KEY_Enter: case enumKeyCodes::CONTROLLER_A:
+                if (auto item = this->focused()) item->activate();
+                return;
+            case enumKeyCodes::CONTROLLER_B: return this->onBack();
+            case enumKeyCodes::CONTROLLER_Y: return this->onY();
+            default: break;
+        }
+        CCLayer::keyDown(key, timestamp);
+    }
+
+    static CCLabelBMFont* heading(char const* text, CCPoint pos) {
+        auto lbl = CCLabelBMFont::create(text, "bigFont.fnt");
+        lbl->setScale(0.42f);
+        lbl->setAnchorPoint({ 0.f, 0.5f });
+        lbl->setPosition(pos);
+        return lbl;
+    }
+
+    void addHints(char const* text) {
+        auto win = CCDirector::get()->getWinSize();
+        auto hint = CCLabelBMFont::create(text, "chatFont.fnt");
+        hint->setScale(0.6f);
+        hint->setColor(TEXT_DIM);
+        hint->setPosition({ win.width / 2, 12.f });
+        this->addChild(hint);
+    }
+};
+
+// ===========================================================================
+// Search screen with its own search bar
+// ===========================================================================
+
+class HandheldSearch : public FocusLayer {
+protected:
+    std::string m_query;
+    CCLabelBMFont* m_barText = nullptr;
+
+    void runSearch(std::string const& q) {
+        auto query = trim(q);
+        if (query.empty()) return;
+        rememberSearch(query);
+        goTo(LevelBrowserLayer::scene(GJSearchObject::create(SearchType::Search, query)));
+    }
+
+    void openKeyboard() {
+        HandheldKeyboard::open("Search levels", m_query, 20, [this](std::string const& text) {
+            m_query = trim(text);
+            this->refreshBar();
+            this->runSearch(m_query);
+        });
+    }
+
+    void refreshBar() {
+        m_barText->setString(m_query.empty() ? "Search levels, creators or IDs..." : m_query.c_str());
+        m_barText->setColor(m_query.empty() ? TEXT_DIM : ccColor3B{ 255, 255, 255 });
+        m_barText->limitLabelWidth(330.f, 0.5f, 0.2f);
+    }
+
+    static CCMenuItemSpriteExtra* chip(std::string const& text, float w, ccColor3B color, std::function<void()> cb) {
+        auto node = CCNode::create();
+        node->setContentSize({ w, 30.f });
+        auto bg = box({ w, 30.f }, color);
+        bg->setPosition({ w / 2, 15.f });
+        node->addChild(bg);
+        auto lbl = CCLabelBMFont::create(text.c_str(), "bigFont.fnt");
+        lbl->limitLabelWidth(w - 14.f, 0.4f, 0.15f);
+        lbl->setPosition({ w / 2, 15.5f });
+        node->addChild(lbl);
+        return CCMenuItemExt::createSpriteExtra(node, [cb](CCMenuItemSpriteExtra*) { cb(); });
+    }
+
+    bool init() {
+        if (!CCLayer::init()) return false;
+        auto win = CCDirector::get()->getWinSize();
+        this->addChild(background(), -1);
+
+        auto title = heading("Search", { 24.f, win.height - 20.f });
+        title->setScale(0.55f);
+        this->addChild(title);
+
+        auto menu = CCMenu::create();
+        menu->setPosition({ 0.f, 0.f });
+        this->addChild(menu);
+
+        // ----- the search bar -----
+        float barW = 400.f;
+        auto barNode = CCNode::create();
+        barNode->setContentSize({ barW, 38.f });
+        auto barBg = box({ barW, 38.f }, { 12, 20, 44 });
+        barBg->setPosition({ barW / 2, 19.f });
+        barNode->addChild(barBg);
+        if (auto glass = frameSprite({ "gj_findBtn_001.png" })) {
+            glass->setScale(0.5f);
+            glass->setPosition({ 22.f, 19.f });
+            barNode->addChild(glass);
+        }
+        m_barText = CCLabelBMFont::create("", "bigFont.fnt");
+        m_barText->setAnchorPoint({ 0.f, 0.5f });
+        m_barText->setPosition({ 42.f, 19.5f });
+        barNode->addChild(m_barText);
+        this->refreshBar();
+        auto bar = CCMenuItemExt::createSpriteExtra(barNode, [this](CCMenuItemSpriteExtra*) { this->openKeyboard(); });
+        bar->setPosition({ 24.f + barW / 2, win.height - 62.f });
+        menu->addChild(bar);
+
+        auto go = chip("Search", 90.f, { 30, 130, 60 }, [this] {
+            if (m_query.empty()) this->openKeyboard();
+            else this->runSearch(m_query);
+        });
+        go->setPosition({ 24.f + barW + 12.f + 45.f, win.height - 62.f });
+        menu->addChild(go);
+        this->addRow({ bar, go });
+
+        // ----- quick filters -----
+        this->addChild(heading("Browse", { 24.f, win.height - 100.f }));
+        struct Preset { char const* name; std::function<GJSearchObject*()> make; };
         auto plain = [](SearchType t) { return [t] { return GJSearchObject::create(t); }; };
         auto filtered = [](std::function<void(GJSearchObject*)> set) {
             return [set] {
@@ -383,525 +525,306 @@ protected:
             { "Magic", plain(SearchType::Magic) },
             { "Demons", filtered([](GJSearchObject* o) { o->m_difficulty = "-2"; o->m_starFilter = true; }) },
             { "Epic", filtered([](GJSearchObject* o) { o->m_epicFilter = true; }) },
-            { "Legendary", filtered([](GJSearchObject* o) { o->m_legendaryFilter = true; }) },
         };
-
-        auto menu = CCMenu::create();
-        menu->setPosition({ 0.f, 0.f });
-        m_mainLayer->addChild(menu);
-
+        float chipW = (win.width - 48.f - 3 * 10.f) / 4.f;
+        std::vector<CCMenuItemSpriteExtra*> row;
         for (size_t i = 0; i < presets.size(); i++) {
             auto make = presets[i].make;
-            auto spr = ButtonSprite::create(presets[i].name, 100, true, "bigFont.fnt", "GJ_button_04.png", 32.f, 0.6f);
-            auto btn = CCMenuItemExt::createSpriteExtra(spr, [this, make](CCMenuItemSpriteExtra*) {
-                auto obj = make();
-                this->onClose(nullptr);
-                openSearch(obj);
-            });
-            int col = static_cast<int>(i % 3);
-            int row = static_cast<int>(i / 3);
-            btn->setPosition({ 200.f + (col - 1) * 125.f, 160.f - row * 50.f });
-            menu->addChild(btn);
+            auto c = chip(presets[i].name, chipW, { 46, 68, 126 }, [make] { goTo(LevelBrowserLayer::scene(make())); });
+            int col = static_cast<int>(i % 4);
+            int line = static_cast<int>(i / 4);
+            c->setPosition({ 24.f + chipW / 2 + col * (chipW + 10.f), win.height - 132.f - line * 40.f });
+            menu->addChild(c);
+            row.push_back(c);
+            if (row.size() == 4) { this->addRow(row); row.clear(); }
         }
-        return true;
+
+        // ----- recent searches -----
+        this->addChild(heading("Recent searches", { 24.f, win.height - 212.f }));
+        auto recents = recentSearches();
+        if (recents.empty()) {
+            auto none = CCLabelBMFont::create("Your searches will show up here", "chatFont.fnt");
+            none->setScale(0.7f);
+            none->setColor(TEXT_DIM);
+            none->setAnchorPoint({ 0.f, 0.5f });
+            none->setPosition({ 26.f, win.height - 240.f });
+            this->addChild(none);
+        } else {
+            std::vector<CCMenuItemSpriteExtra*> recentRow;
+            float x = 24.f;
+            for (auto& text : recents) {
+                float w = std::clamp(30.f + static_cast<float>(text.size()) * 8.f, 70.f, 140.f);
+                if (x + w > win.width - 24.f) break;
+                auto c = chip(text, w, { 70, 45, 110 }, [this, text] {
+                    m_query = text;
+                    this->refreshBar();
+                    this->runSearch(text);
+                });
+                c->setPosition({ x + w / 2, win.height - 240.f });
+                menu->addChild(c);
+                recentRow.push_back(c);
+                x += w + 8.f;
+            }
+            this->addRow(recentRow);
+        }
+
+        this->addHints("A Select    B Back    Y Type    D-pad / stick to move");
+        return this->initFocus();
     }
+
+    void onBack() override;
+    void onY() override { this->openKeyboard(); }
 
 public:
-    static QuickFilters* create() {
-        auto ret = new QuickFilters();
-        if (ret->init()) {
-            ret->autorelease();
-            return ret;
-        }
-        delete ret;
-        return nullptr;
-    }
-};
-
-// ---------------------------------------------------------------------------
-// Menu cursor: move through any menu with a controller
-// ---------------------------------------------------------------------------
-
-class MenuCursor : public CCObject {
-    Ref<CCMenuItem> m_selected;
-    Ref<CCDrawNode> m_draw;
-    bool m_shown = false;
-    float m_time = 0.f;
-
-    // battery saver state
-    double m_normalInterval = 0.0;
-    bool m_saving = false;
-
-public:
-    static MenuCursor* get() {
-        static MenuCursor* s = [] {
-            auto c = new MenuCursor();
-            c->m_draw = CCDrawNode::create();
-            return c;
-        }();
-        return s;
-    }
-
     static CCScene* scene() {
-        auto s = CCDirector::get()->getRunningScene();
-        if (!s || typeinfo_cast<CCTransitionScene*>(s)) return nullptr;
+        auto layer = new HandheldSearch();
+        if (!layer->init()) {
+            delete layer;
+            return nullptr;
+        }
+        layer->autorelease();
+        auto s = CCScene::create();
+        s->addChild(layer);
         return s;
     }
-
-    // The front-most layer (a popup if one is open)
-    CCNode* topLayer() {
-        auto s = scene();
-        if (!s) return nullptr;
-        CCNode* best = nullptr;
-        for (auto child : CCArrayExt<CCNode*>(s->getChildren())) {
-            if (child == m_draw.data() || !child->isVisible()) continue;
-            if (!best || child->getZOrder() >= best->getZOrder()) best = child;
-        }
-        return best;
-    }
-
-    static void collect(CCNode* node, std::vector<CCMenuItem*>& out) {
-        if (!node || !node->isVisible()) return;
-        if (auto menu = typeinfo_cast<CCMenu*>(node)) {
-            if (!menu->isEnabled() || !menu->isTouchEnabled()) return;
-            for (auto child : CCArrayExt<CCNode*>(menu->getChildren())) {
-                auto item = typeinfo_cast<CCMenuItem*>(child);
-                if (item && item->isVisible() && item->isEnabled()) out.push_back(item);
-            }
-            return;
-        }
-        if (auto children = node->getChildren()) {
-            for (auto child : CCArrayExt<CCNode*>(children)) collect(child, out);
-        }
-    }
-
-    static CCRect worldRect(CCMenuItem* item) {
-        auto parent = item->getParent();
-        auto bb = item->boundingBox();
-        if (!parent) return bb;
-        auto a = parent->convertToWorldSpace(bb.origin);
-        auto b = parent->convertToWorldSpace(bb.origin + CCPoint(bb.size.width, bb.size.height));
-        return { std::min(a.x, b.x), std::min(a.y, b.y), std::abs(b.x - a.x), std::abs(b.y - a.y) };
-    }
-
-    static CCPoint center(CCRect const& r) { return { r.getMidX(), r.getMidY() }; }
-
-    std::vector<CCMenuItem*> items() {
-        std::vector<CCMenuItem*> out;
-        collect(this->topLayer(), out);
-        auto win = CCDirector::get()->getWinSize();
-        std::erase_if(out, [&](CCMenuItem* item) {
-            auto c = center(worldRect(item));
-            return c.x < 0 || c.y < 0 || c.x > win.width || c.y > win.height;
-        });
-        return out;
-    }
-
-    CCMenuItem* pickDefault(std::vector<CCMenuItem*> const& list) {
-        auto win = CCDirector::get()->getWinSize();
-        CCPoint mid = { win.width / 2, win.height / 2 };
-        CCMenuItem* best = nullptr;
-        float bestD = 1e9f;
-        for (auto item : list) {
-            float d = ccpDistance(center(worldRect(item)), mid);
-            if (d < bestD) { bestD = d; best = item; }
-        }
-        return best;
-    }
-
-    bool active() {
-        return setting<bool>("controller-cursor") && controllerConnected() && !inGameplay()
-            && !HandheldKeyboard::isOpen() && scene() != nullptr;
-    }
-
-    void hide() {
-        if (m_draw->getParent()) m_draw->removeFromParentAndCleanup(false);
-    }
-
-    void move(float dx, float dy) {
-        auto list = this->items();
-        if (list.empty()) return;
-        if (!m_selected || std::find(list.begin(), list.end(), m_selected.data()) == list.end()) {
-            m_selected = this->pickDefault(list);
-            return;
-        }
-        auto from = center(worldRect(m_selected));
-        CCMenuItem* best = nullptr;
-        float bestScore = 1e9f;
-        for (auto item : list) {
-            if (item == m_selected.data()) continue;
-            auto d = center(worldRect(item)) - from;
-            float along = d.x * dx + d.y * dy;
-            if (along <= 4.f) continue;
-            float across = std::abs(d.x * dy - d.y * dx);
-            float score = along + across * 2.2f;
-            if (score < bestScore) { bestScore = score; best = item; }
-        }
-        if (best) m_selected = best;
-    }
-
-    // Returns true when the key was used by the cursor
-    bool handle(enumKeyCodes key) {
-        if (!this->active()) return false;
-        float dx = 0, dy = 0;
-        switch (key) {
-            case enumKeyCodes::CONTROLLER_Up: case enumKeyCodes::CONTROLLER_LTHUMBSTICK_UP: dy = 1; break;
-            case enumKeyCodes::CONTROLLER_Down: case enumKeyCodes::CONTROLLER_LTHUMBSTICK_DOWN: dy = -1; break;
-            case enumKeyCodes::CONTROLLER_Left: case enumKeyCodes::CONTROLLER_LTHUMBSTICK_LEFT: dx = -1; break;
-            case enumKeyCodes::CONTROLLER_Right: case enumKeyCodes::CONTROLLER_LTHUMBSTICK_RIGHT: dx = 1; break;
-            case enumKeyCodes::CONTROLLER_A: {
-                if (!m_shown || !m_selected) return false;
-                Ref<CCMenuItem> item = m_selected;
-                item->selected();
-                item->unselected();
-                item->activate();
-                return true;
-            }
-            default: return false;
-        }
-        if (!m_shown) {
-            m_shown = true;
-            auto list = this->items();
-            if (!m_selected || std::find(list.begin(), list.end(), m_selected.data()) == list.end()) {
-                m_selected = this->pickDefault(list);
-            }
-            return true;
-        }
-        this->move(dx, dy);
-        return true;
-    }
-
-    void batterySaver() {
-        auto dir = CCDirector::get();
-        bool on = setting<bool>("battery-saver");
-        double want = 1.0 / static_cast<double>(std::max<int64_t>(15, setting<int64_t>("menu-fps")));
-        if (!on || inGameplay()) {
-            if (m_saving) {
-                dir->setAnimationInterval(m_normalInterval);
-                m_saving = false;
-            }
-            return;
-        }
-        if (!m_saving) {
-            double cur = dir->getAnimationInterval();
-            if (cur < want) {
-                m_normalInterval = cur;
-                dir->setAnimationInterval(want);
-                m_saving = true;
-            }
-        }
-    }
-
-    void tick(float dt) {
-        this->batterySaver();
-        m_time += dt;
-        if (!this->active() || !m_shown) {
-            if (!controllerConnected()) m_shown = false;
-            return this->hide();
-        }
-        auto list = this->items();
-        if (!m_selected || std::find(list.begin(), list.end(), m_selected.data()) == list.end()) {
-            m_selected = this->pickDefault(list);
-        }
-        auto s = scene();
-        if (!m_selected || !s) return this->hide();
-
-        if (m_draw->getParent() != s) {
-            this->hide();
-            s->addChild(m_draw, 100000);
-        }
-        m_draw->clear();
-        auto r = worldRect(m_selected);
-        float pad = 3.f;
-        CCPoint a = { r.getMinX() - pad, r.getMinY() - pad };
-        CCPoint b = { r.getMaxX() + pad, r.getMinY() - pad };
-        CCPoint c = { r.getMaxX() + pad, r.getMaxY() + pad };
-        CCPoint d = { r.getMinX() - pad, r.getMaxY() + pad };
-        float pulse = 0.65f + 0.35f * std::sin(m_time * 6.f);
-        ccColor4F col = { 1.f, 0.85f, 0.1f, pulse };
-        m_draw->drawSegment(a, b, 1.6f, col);
-        m_draw->drawSegment(b, c, 1.6f, col);
-        m_draw->drawSegment(c, d, 1.6f, col);
-        m_draw->drawSegment(d, a, 1.6f, col);
-    }
 };
 
-$on_mod(Loaded) {
-    CCDirector::get()->getScheduler()->scheduleSelector(
-        schedule_selector(MenuCursor::tick), MenuCursor::get(), 0.f, false);
-}
+// ===========================================================================
+// Home screen: Recent cards + App tiles
+// ===========================================================================
 
-// ----- Every controller button goes through here first -----
+class HandheldHome : public FocusLayer {
+protected:
+    CCLabelBMFont* m_clock = nullptr;
 
-static CCScrollLayerExt* findScroll(CCNode* node) {
-    if (!node || !node->isVisible()) return nullptr;
-    if (auto s = typeinfo_cast<CCScrollLayerExt*>(node)) return s;
-    if (auto children = node->getChildren()) {
-        for (auto child : CCArrayExt<CCNode*>(children)) {
-            if (auto s = findScroll(child)) return s;
-        }
-    }
-    return nullptr;
-}
-
-static bool handleControllerKey(enumKeyCodes key) {
-    if (inGameplay() || HandheldKeyboard::isOpen()) return false;
-    auto cursor = MenuCursor::get();
-
-    if ((key == enumKeyCodes::CONTROLLER_LB || key == enumKeyCodes::CONTROLLER_RB) && setting<bool>("page-buttons")) {
-        if (auto browser = typeinfo_cast<LevelBrowserLayer*>(cursor->topLayer())) {
-            bool next = key == enumKeyCodes::CONTROLLER_RB;
-            auto arrow = next ? browser->m_rightArrow : browser->m_leftArrow;
-            // press GD's own arrow button (works on every platform)
-            if (arrow && arrow->isVisible() && arrow->isEnabled()) arrow->activate();
-            return true;
-        }
-    }
-
-    if ((key == enumKeyCodes::CONTROLLER_RTHUMBSTICK_UP || key == enumKeyCodes::CONTROLLER_RTHUMBSTICK_DOWN)
-        && setting<bool>("stick-scroll")) {
-        if (auto scroll = findScroll(cursor->topLayer())) {
-            scroll->scrollLayer(key == enumKeyCodes::CONTROLLER_RTHUMBSTICK_DOWN ? 40.f : -40.f);
-            return true;
-        }
-    }
-
-    return cursor->handle(key);
-}
-
-class $modify(HandheldDispatcher, CCKeyboardDispatcher) {
-    bool dispatchKeyboardMSG(enumKeyCodes key, bool down, bool repeat, double time) {
-        if (down && handleControllerKey(key)) return true;
-        return CCKeyboardDispatcher::dispatchKeyboardMSG(key, down, repeat, time);
-    }
-};
-
-// ---------------------------------------------------------------------------
-// Bigger tap areas (same look, easier to hit)
-// ---------------------------------------------------------------------------
-
-class $modify(HandheldMenuItem, CCMenuItem) {
-    CCRect rect() {
-        auto r = CCMenuItem::rect();
-        float f = static_cast<float>(setting<double>("tap-area"));
-        if (f <= 1.001f) return r;
-        float dw = r.size.width * (f - 1.f) / 2.f;
-        float dh = r.size.height * (f - 1.f) / 2.f;
-        return { r.origin.x - dw, r.origin.y - dh, r.size.width + dw * 2.f, r.size.height + dh * 2.f };
-    }
-};
-
-// ---------------------------------------------------------------------------
-// Rumble when you die or win
-// ---------------------------------------------------------------------------
-
-class $modify(HandheldPlayLayer, PlayLayer) {
-    void destroyPlayer(PlayerObject* player, GameObject* object) {
-        bool wasDead = player && player->m_isDead;
-        PlayLayer::destroyPlayer(player, object);
-        if (player && !wasDead && player->m_isDead && object != m_anticheatSpike && setting<bool>("rumble")) {
-            hhRumble(0.6f, 220);
-        }
-    }
-
-    void levelComplete() {
-        PlayLayer::levelComplete();
-        if (setting<bool>("rumble")) hhRumble(0.35f, 450);
-    }
-};
-
-// ---------------------------------------------------------------------------
-// Any text box: open the big keyboard instead of the system one
-// ---------------------------------------------------------------------------
-
-class $modify(HandheldTextInput, CCTextInputNode) {
-    void onClickTrackNode(bool selected) {
-        if (!selected || HandheldKeyboard::isOpen() || !keyboardWanted()) {
-            return CCTextInputNode::onClickTrackNode(selected);
-        }
-        Ref<CCTextInputNode> self = this;
-        KeyboardOptions opts;
-        opts.title = m_caption.empty() ? std::string("Type") : m_caption;
-        opts.initial = this->getString();
-        opts.maxLen = m_maxLabelLength > 0 ? static_cast<size_t>(m_maxLabelLength) : 0;
-        opts.allowed = m_allowedChars;
-        opts.onDone = [self](std::string const& text) {
-            self->setString(text);
-            if (self->m_delegate) self->m_delegate->textChanged(self);
-        };
-        openKeyboard(std::move(opts));
-    }
-};
-
-// ---------------------------------------------------------------------------
-// Search screen: Type / ID / Quick buttons
-// ---------------------------------------------------------------------------
-
-class $modify(HandheldSearchLayer, LevelSearchLayer) {
-    void runSearch(std::string const& text) {
-        rememberSearch(text);
-        m_searchInput->setString(text);
-        this->onSearch(nullptr);
-    }
-
-    bool init(int type) {
-        if (!LevelSearchLayer::init(type)) return false;
-        if (!m_searchInput) return true;
-
-        auto button = [](char const* text, std::function<void()> cb) {
-            auto spr = ButtonSprite::create(text, "bigFont.fnt", "GJ_button_04.png", 0.8f);
-            spr->setScale(0.55f);
-            return CCMenuItemExt::createSpriteExtra(spr, [cb](CCMenuItemSpriteExtra*) { cb(); });
-        };
-
-        auto typeBtn = button("Type", [this] {
-            KeyboardOptions opts;
-            opts.title = "Search levels";
-            opts.initial = m_searchInput->getString();
-            opts.maxLen = 20;
-            opts.recent = recentSearches();
-            opts.onDone = [this](std::string const& text) { this->runSearch(text); };
-            openKeyboard(std::move(opts));
-        });
-        typeBtn->setID("handheld-type-button"_spr);
-
-        auto idBtn = button("ID", [this] {
-            KeyboardOptions opts;
-            opts.title = "Level ID";
-            opts.maxLen = 10;
-            opts.allowed = "0123456789";
-            opts.onDone = [this](std::string const& text) { if (!text.empty()) this->runSearch(text); };
-            openKeyboard(std::move(opts));
-        });
-        idBtn->setID("handheld-id-button"_spr);
-
-        auto quickBtn = button("Quick", [] {
-            if (auto p = QuickFilters::create()) p->show();
-        });
-        quickBtn->setID("handheld-quick-button"_spr);
-
-        auto parent = m_searchInput->getParent();
-        auto world = parent ? parent->convertToWorldSpace(m_searchInput->getPosition()) : m_searchInput->getPosition();
-        float inputW = m_searchInput->getScaledContentSize().width;
-        if (inputW < 50.f) inputW = 300.f;
-
-        auto menu = CCMenu::create();
-        menu->setID("handheld-search-menu"_spr);
-        menu->setPosition({ 0.f, 0.f });
-        typeBtn->setPosition({ std::max(world.x - inputW / 2 - 34.f, 70.f), world.y });
-        menu->addChild(typeBtn);
-
-        // ID and Quick sit in the bottom-left corner
-        idBtn->setPosition({ 34.f, 26.f });
-        quickBtn->setPosition({ 92.f, 26.f });
-        menu->addChild(idBtn);
-        menu->addChild(quickBtn);
-        this->addChild(menu, 10);
-        return true;
-    }
-};
-
-// ---------------------------------------------------------------------------
-// Level lists: filter by name
-// ---------------------------------------------------------------------------
-
-class $modify(HandheldBrowser, LevelBrowserLayer) {
-    struct Fields {
-        std::string filter;
-        Ref<CCArray> lastItems;
-        CCLabelBMFont* label = nullptr;
-        CCMenuItemSpriteExtra* clearBtn = nullptr;
-    };
-
-    bool init(GJSearchObject* object) {
-        if (!LevelBrowserLayer::init(object)) return false;
-        if (!setting<bool>("list-search")) return true;
-
-        auto win = CCDirector::sharedDirector()->getWinSize();
-        auto menu = CCMenu::create();
-        menu->setID("handheld-list-search"_spr);
-        menu->setPosition({ 0.f, 0.f });
-        this->addChild(menu, 20);
-
-        CCNode* spr = CCSprite::createWithSpriteFrameName("gj_findBtn_001.png");
-        if (spr) spr->setScale(0.75f);
-        else {
-            auto b = ButtonSprite::create("Find", "bigFont.fnt", "GJ_button_04.png", 0.8f);
-            b->setScale(0.5f);
-            spr = b;
-        }
-        auto btn = CCMenuItemExt::createSpriteExtra(spr, [this](CCMenuItemSpriteExtra*) {
-            KeyboardOptions opts;
-            opts.title = "Filter by name";
-            opts.initial = m_fields->filter;
-            opts.maxLen = 40;
-            opts.onDone = [this](std::string const& text) { this->setFilter(text); };
-            openKeyboard(std::move(opts));
-        });
-        btn->setPosition({ 26.f, win.height - 70.f });
-        menu->addChild(btn);
-
-        auto clearSpr = CCSprite::createWithSpriteFrameName("GJ_deleteIcon_001.png");
-        if (clearSpr) {
-            clearSpr->setScale(0.55f);
-            m_fields->clearBtn = CCMenuItemExt::createSpriteExtra(clearSpr, [this](CCMenuItemSpriteExtra*) { this->setFilter(""); });
-            m_fields->clearBtn->setPosition({ 26.f, win.height - 98.f });
-            m_fields->clearBtn->setVisible(false);
-            menu->addChild(m_fields->clearBtn);
-        }
-
-        m_fields->label = CCLabelBMFont::create("", "goldFont.fnt");
-        m_fields->label->setAnchorPoint({ 0.f, 0.5f });
-        m_fields->label->setPosition({ 44.f, win.height - 70.f });
-        m_fields->label->setVisible(false);
-        this->addChild(m_fields->label, 20);
-        return true;
-    }
-
-    void setFilter(std::string text) {
-        text = trim(text);
-        m_fields->filter = text;
-        if (m_fields->label) {
-            m_fields->label->setString(fmt::format("\"{}\"", text).c_str());
-            m_fields->label->limitLabelWidth(110.f, 0.45f, 0.2f);
-            m_fields->label->setVisible(!text.empty());
-        }
-        if (m_fields->clearBtn) m_fields->clearBtn->setVisible(!text.empty());
-        if (m_fields->lastItems) this->setupLevelBrowser(m_fields->lastItems);
-    }
-
-    // Your own / saved lists are filtered as a whole, not just the page you're on
-    CCArray* everything() {
-        if (!m_searchObject) return nullptr;
-        int type = static_cast<int>(m_searchObject->m_searchType);
-        int folder = m_searchObject->m_folder;
-        switch (type) {
-            case 98: return LocalLevelManager::get()->m_localLevels;                  // My Levels
-            case 99: return GameLevelManager::get()->getSavedLevels(false, folder);   // Saved
-            case 100: return GameLevelManager::get()->getSavedLevels(true, folder);   // Favorites
-            case 102: return LocalLevelManager::get()->m_localLists;                  // My Lists
-#ifndef GEODE_IS_IOS
-            case 103: return GameLevelManager::get()->getSavedLevelLists(folder);     // Saved Lists (not bound on iOS)
+    static std::string clockText() {
+        auto now = std::time(nullptr);
+        std::tm tm{};
+#ifdef _WIN32
+        localtime_s(&tm, &now);
+#else
+        localtime_r(&now, &tm);
 #endif
-            default: return nullptr;
-        }
+        char buf[8];
+        std::strftime(buf, sizeof(buf), "%H:%M", &tm);
+        return buf;
     }
 
-    void setupLevelBrowser(CCArray* items) {
-        if (items != m_fields->lastItems.data()) m_fields->lastItems = items;
-        auto needle = lower(m_fields->filter);
-        if (needle.empty() || !items) return LevelBrowserLayer::setupLevelBrowser(items);
+    void tickClock(float) { m_clock->setString(clockText().c_str()); }
 
-        auto source = this->everything();
-        if (!source) source = items;
-        auto out = CCArray::create();
-        for (auto obj : CCArrayExt<CCObject*>(source)) {
-            std::string name;
-            if (auto lvl = typeinfo_cast<GJGameLevel*>(obj)) name = lvl->m_levelName;
-            else if (auto list = typeinfo_cast<GJLevelList*>(obj)) name = list->m_listName;
-            else continue;
-            if (lower(name).find(needle) != std::string::npos) out->addObject(obj);
+    CCMenuItemSpriteExtra* levelCard(GJGameLevel* lvl, CCSize size) {
+        int diff = difficultyOf(lvl);
+        auto node = CCNode::create();
+        node->setContentSize(size);
+
+        auto bg = box(size, difficultyColor(diff));
+        bg->setPosition({ size.width / 2, size.height / 2 });
+        node->addChild(bg);
+        auto shade = box({ size.width, size.height * 0.45f }, { 0, 0, 0 }, 110);
+        shade->setPosition({ size.width / 2, size.height * 0.225f });
+        node->addChild(shade);
+
+        if (auto face = GJDifficultySprite::create(diff, GJDifficultyName::Short)) {
+            face->setScale(0.75f);
+            face->setPosition({ size.width / 2, size.height * 0.68f });
+            node->addChild(face);
         }
-        LevelBrowserLayer::setupLevelBrowser(out);
+
+        auto name = CCLabelBMFont::create(lvl->m_levelName.c_str(), "bigFont.fnt");
+        name->setAnchorPoint({ 0.f, 0.5f });
+        name->limitLabelWidth(size.width - 12.f, 0.38f, 0.12f);
+        name->setPosition({ 6.f, size.height * 0.29f });
+        node->addChild(name);
+
+        auto by = CCLabelBMFont::create(lvl->m_creatorName.empty() ? "" : fmt::format("by {}", lvl->m_creatorName).c_str(), "chatFont.fnt");
+        by->setAnchorPoint({ 0.f, 0.5f });
+        by->setColor(TEXT_DIM);
+        by->limitLabelWidth(size.width - 12.f, 0.55f, 0.2f);
+        by->setPosition({ 6.f, size.height * 0.12f });
+        node->addChild(by);
+
+        Ref<GJGameLevel> ref = lvl;
+        return CCMenuItemExt::createSpriteExtra(node, [ref](CCMenuItemSpriteExtra*) {
+            goTo(LevelInfoLayer::scene(ref, false));
+        });
+    }
+
+    CCMenuItemSpriteExtra* tile(char const* label, std::initializer_list<char const*> icons, ccColor3B color, std::function<void()> cb) {
+        constexpr float S = 54.f;
+        auto node = CCNode::create();
+        node->setContentSize({ S, S + 16.f });
+        auto bg = box({ S, S }, color);
+        bg->setPosition({ S / 2, 16.f + S / 2 });
+        node->addChild(bg);
+        if (auto icon = frameSprite(icons)) {
+            float big = std::max(icon->getContentSize().width, icon->getContentSize().height);
+            icon->setScale(34.f / big);
+            icon->setPosition({ S / 2, 16.f + S / 2 });
+            node->addChild(icon);
+        } else {
+            auto letter = CCLabelBMFont::create(std::string(1, label[0]).c_str(), "bigFont.fnt");
+            letter->setScale(0.8f);
+            letter->setPosition({ S / 2, 16.f + S / 2 });
+            node->addChild(letter);
+        }
+        auto text = CCLabelBMFont::create(label, "chatFont.fnt");
+        text->limitLabelWidth(S + 8.f, 0.55f, 0.2f);
+        text->setPosition({ S / 2, 6.f });
+        node->addChild(text);
+        return CCMenuItemExt::createSpriteExtra(node, [cb](CCMenuItemSpriteExtra*) { cb(); });
+    }
+
+    bool init() {
+        if (!CCLayer::init()) return false;
+        auto win = CCDirector::get()->getWinSize();
+        this->addChild(background(), -1);
+
+        // top bar
+        auto title = CCLabelBMFont::create("GD Handheld", "bigFont.fnt");
+        title->setScale(0.5f);
+        title->setAnchorPoint({ 0.f, 0.5f });
+        title->setPosition({ 24.f, win.height - 18.f });
+        this->addChild(title);
+
+        m_clock = CCLabelBMFont::create(clockText().c_str(), "bigFont.fnt");
+        m_clock->setScale(0.45f);
+        m_clock->setAnchorPoint({ 1.f, 0.5f });
+        m_clock->setPosition({ win.width - 24.f, win.height - 18.f });
+        this->addChild(m_clock);
+        this->schedule(schedule_selector(HandheldHome::tickClock), 1.f);
+
+        auto menu = CCMenu::create();
+        menu->setPosition({ 0.f, 0.f });
+        this->addChild(menu);
+
+        // ----- Recent -----
+        this->addChild(heading("Recent", { 24.f, win.height - 46.f }));
+        float cardW = std::min(126.f, (win.width - 48.f - 3 * 10.f) / 4.f);
+        CCSize cardSize = { cardW, 96.f };
+        float cardY = win.height - 106.f;
+        std::vector<CCMenuItemSpriteExtra*> cards;
+        auto levels = recentLevels(4);
+        for (size_t i = 0; i < levels.size(); i++) {
+            auto card = this->levelCard(levels[i], cardSize);
+            card->setPosition({ 24.f + cardW / 2 + i * (cardW + 10.f), cardY });
+            menu->addChild(card);
+            cards.push_back(card);
+        }
+        if (cards.empty()) {
+            auto node = CCNode::create();
+            float w = cardW * 2 + 10.f;
+            node->setContentSize({ w, cardSize.height });
+            auto bg = box({ w, cardSize.height }, TILE);
+            bg->setPosition({ w / 2, cardSize.height / 2 });
+            node->addChild(bg);
+            auto lbl = CCLabelBMFont::create("Play some online levels\nand they'll show up here", "chatFont.fnt");
+            lbl->setScale(0.7f);
+            lbl->setAlignment(kCCTextAlignmentCenter);
+            lbl->setPosition({ w / 2, cardSize.height / 2 });
+            node->addChild(lbl);
+            auto empty = CCMenuItemExt::createSpriteExtra(node, [](CCMenuItemSpriteExtra*) { goTo(CreatorLayer::scene()); });
+            empty->setPosition({ 24.f + w / 2, cardY });
+            menu->addChild(empty);
+            cards.push_back(empty);
+        }
+        this->addRow(cards);
+
+        // ----- Apps -----
+        this->addChild(heading("Apps", { 24.f, win.height - 172.f }));
+        std::vector<CCMenuItemSpriteExtra*> apps = {
+            tile("Main Levels", { "GJ_playBtn_001.png" }, { 40, 120, 60 }, [] { goTo(LevelSelectLayer::scene(0)); }),
+            tile("Online", { "GJ_creatorBtn_001.png" }, TILE, [] { goTo(CreatorLayer::scene()); }),
+            tile("Search", { "gj_findBtn_001.png" }, TILE, [] { goTo(HandheldSearch::scene()); }),
+            tile("My Levels", { "GJ_createBtn_001.png", "GJ_creatorBtn_001.png" }, TILE,
+                 [] { goTo(LevelBrowserLayer::scene(GJSearchObject::create(SearchType::MyLevels))); }),
+            tile("Saved", { "GJ_savedBtn_001.png", "GJ_starBtn_001.png" }, TILE,
+                 [] { goTo(LevelBrowserLayer::scene(GJSearchObject::create(SearchType::SavedLevels))); }),
+            tile("Icon Kit", { "GJ_garageBtn_001.png" }, TILE, [] { goTo(GJGarageLayer::scene()); }),
+            tile("Settings", { "GJ_optionsBtn_001.png" }, TILE, [] { OptionsLayer::create()->showLayer(false); }),
+            tile("Classic", { "GJ_menuBtn_001.png", "GJ_arrow_03_001.png" }, { 60, 60, 80 },
+                 [] { CCDirector::get()->replaceScene(CCTransitionFade::create(0.35f, MenuLayer::scene(false))); }),
+        };
+        float tileGap = std::min(14.f, (win.width - 48.f - apps.size() * 54.f) / (apps.size() - 1));
+        for (size_t i = 0; i < apps.size(); i++) {
+            apps[i]->setPosition({ 24.f + 27.f + i * (54.f + tileGap), win.height - 222.f });
+            menu->addChild(apps[i]);
+        }
+        this->addRow(apps);
+
+        this->addHints("A Select    B Classic menu    Y Search    D-pad / stick to move");
+        m_r = 0;
+        return this->initFocus();
+    }
+
+    void onBack() override {
+        CCDirector::get()->replaceScene(CCTransitionFade::create(0.35f, MenuLayer::scene(false)));
+    }
+
+    void onY() override { goTo(HandheldSearch::scene()); }
+
+public:
+    static CCScene* scene() {
+        auto layer = new HandheldHome();
+        if (!layer->init()) {
+            delete layer;
+            return nullptr;
+        }
+        layer->autorelease();
+        auto s = CCScene::create();
+        s->addChild(layer);
+        return s;
+    }
+};
+
+void HandheldSearch::onBack() {
+    CCDirector::get()->popScene();
+}
+
+static void openHome() {
+    if (auto s = HandheldHome::scene()) {
+        CCDirector::get()->replaceScene(CCTransitionFade::create(0.35f, s));
+    }
+}
+
+// ===========================================================================
+// Hooks
+// ===========================================================================
+
+class $modify(HandheldMenuLayer, MenuLayer) {
+    bool init() {
+        if (!MenuLayer::init()) return false;
+
+        if (Mod::get()->getSettingValue<bool>("menu-button")) {
+            auto spr = ButtonSprite::create("Handheld", "bigFont.fnt", "GJ_button_04.png", 0.8f);
+            spr->setScale(0.55f);
+            auto btn = CCMenuItemExt::createSpriteExtra(spr, [](CCMenuItemSpriteExtra*) { openHome(); });
+            btn->setID("handheld-home-button"_spr);
+            if (auto bottom = this->getChildByID("bottom-menu")) {
+                bottom->addChild(btn);
+                bottom->updateLayout();
+            } else {
+                auto menu = CCMenu::create();
+                menu->setPosition({ 60.f, 30.f });
+                menu->addChild(btn);
+                this->addChild(menu, 10);
+            }
+        }
+
+        static bool launched = false;
+        if (!launched) {
+            launched = true;
+            auto mode = Mod::get()->getSettingValue<std::string>("open-on-launch");
+            bool open = mode == "Always" || (mode == "Controller connected" && PlatformToolbox::isControllerConnected());
+            if (open) Loader::get()->queueInMainThread([] { openHome(); });
+        }
+        return true;
+    }
+};
+
+class $modify(HandheldLevelInfo, LevelInfoLayer) {
+    bool init(GJGameLevel* level, bool challenge) {
+        if (!LevelInfoLayer::init(level, challenge)) return false;
+        if (level) rememberLevel(level->m_levelID.value());
+        return true;
     }
 };
